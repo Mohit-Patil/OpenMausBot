@@ -33,6 +33,19 @@ function decodeConfig(raw) {
 }
 const QUESTION_TIMEOUT_NOTE = "No answer was given — use your best judgment.";
 const DENY_TIMEOUT_NOTE = "OpenMausBot: nobody answered this permission request in time. Skip this action and finish what you can without it.";
+function assistantTextPhase(value) {
+    return value === "commentary" || value === "final_answer" ? value : undefined;
+}
+function webSearchDetail(item) {
+    const actionQueries = Array.isArray(item?.action?.queries) ? item.action.queries : [];
+    const fallbackQueries = Array.isArray(item?.query) ? item.query : [item?.query];
+    const source = actionQueries.length ? actionQueries : fallbackQueries;
+    const queries = source
+        .filter((query) => typeof query === "string")
+        .map((query) => query.trim())
+        .filter(Boolean);
+    return queries.length ? queries.join(" · ") : undefined;
+}
 export const CodexDriver = {
     driverKind: DRIVER_KIND,
     metadata: { displayName: "Codex", supportsMultipleInstances: true },
@@ -69,7 +82,10 @@ export const CodexDriver = {
                 stdio: ["pipe", "pipe", "pipe"],
                 detached: true,
             });
-            const state = { settled: false, lastText: "", sawStreamDelta: false };
+            const state = { settled: false };
+            const agentMessagePhaseByItem = new Map();
+            const agentMessageItemsWithDelta = new Set();
+            let sawUnkeyedAgentMessageDelta = false;
             const asks = new Map();
             let nextId = 1;
             const rpcPending = new Map();
@@ -175,8 +191,13 @@ export const CodexDriver = {
                     case "item/agentMessage/delta": {
                         const delta = typeof p.delta === "string" ? p.delta : "";
                         if (delta) {
-                            state.sawStreamDelta = true;
-                            emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta });
+                            const itemId = typeof p.itemId === "string" ? p.itemId : undefined;
+                            if (itemId)
+                                agentMessageItemsWithDelta.add(itemId);
+                            else
+                                sawUnkeyedAgentMessageDelta = true;
+                            const phase = assistantTextPhase(p.phase) ?? (itemId ? agentMessagePhaseByItem.get(itemId) : undefined);
+                            emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta, phase });
                         }
                         break;
                     }
@@ -189,6 +210,12 @@ export const CodexDriver = {
                     }
                     case "item/started": {
                         const item = p.item ?? {};
+                        if (item.type === "agentMessage") {
+                            const phase = assistantTextPhase(item.phase);
+                            if (typeof item.id === "string" && phase)
+                                agentMessagePhaseByItem.set(item.id, phase);
+                            break;
+                        }
                         const title = item.type === "commandExecution"
                             ? String(item.command ?? "shell").slice(0, 80)
                             : item.type === "fileChange"
@@ -198,29 +225,56 @@ export const CodexDriver = {
                                     : item.type === "webSearch"
                                         ? "web_search"
                                         : null;
-                        if (title)
-                            emit({ ...base(threadId, turnId), type: "item.started", itemType: "tool", itemId: item.id, title });
+                        if (title) {
+                            emit({
+                                ...base(threadId, turnId),
+                                type: "item.started",
+                                itemType: "tool",
+                                itemId: item.id,
+                                title,
+                                detail: item.type === "webSearch" ? webSearchDetail(item) : undefined,
+                            });
+                        }
                         break;
                     }
                     case "item/completed": {
                         const item = p.item ?? {};
                         if (item.type === "agentMessage") {
+                            const itemId = typeof item.id === "string" ? item.id : undefined;
+                            const phase = assistantTextPhase(item.phase) ?? (itemId ? agentMessagePhaseByItem.get(itemId) : undefined);
+                            const sawStreamDelta = itemId
+                                ? agentMessageItemsWithDelta.delete(itemId) || sawUnkeyedAgentMessageDelta
+                                : sawUnkeyedAgentMessageDelta;
+                            sawUnkeyedAgentMessageDelta = false;
                             if (item.text?.trim()) {
-                                state.lastText = item.text;
-                                if (!state.sawStreamDelta) {
-                                    emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta: item.text });
+                                if (!sawStreamDelta) {
+                                    emit({
+                                        ...base(threadId, turnId),
+                                        type: "content.delta",
+                                        streamKind: "assistant_text",
+                                        delta: item.text,
+                                        phase,
+                                    });
                                 }
-                                state.sawStreamDelta = false;
-                                emit({ ...base(threadId, turnId), type: "item.completed", itemType: "assistant_text", text: item.text });
+                                emit({
+                                    ...base(threadId, turnId),
+                                    type: "item.completed",
+                                    itemType: "assistant_text",
+                                    text: item.text,
+                                    phase,
+                                });
                             }
+                            if (itemId)
+                                agentMessagePhaseByItem.delete(itemId);
                         }
-                        else if (["commandExecution", "fileChange", "mcpToolCall"].includes(item.type)) {
+                        else if (["commandExecution", "fileChange", "mcpToolCall", "webSearch"].includes(item.type)) {
                             emit({
                                 ...base(threadId, turnId),
                                 type: "item.completed",
                                 itemType: "tool",
                                 itemId: item.id,
                                 ok: item.status !== "failed" && item.status !== "declined",
+                                detail: item.type === "webSearch" ? webSearchDetail(item) : undefined,
                             });
                         }
                         else if (item.type === "reasoning") {

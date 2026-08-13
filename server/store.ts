@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import { DATA_DIR } from "./config.ts";
-import { newId, type ModelSelection, type ThreadId } from "./contracts.ts";
+import { newId, type ModelSelection, type ThreadId, type TurnId } from "./contracts.ts";
 
 export type MausColor =
   | "green"
@@ -41,10 +41,16 @@ export interface Message {
   id: string;
   role: "bot" | "user";
   kind: "text" | "options" | "activity" | "screen";
+  /** Provider turn that produced this message. Absent on legacy and user-authored rows. */
+  turnId?: TurnId;
+  /** Canonical provider timestamp for the start of the producing turn. */
+  turnStartedAt?: number;
+  /** Canonical provider timestamp when this message's activity settled. */
+  completedAt?: number;
   text?: string;
   card?: OptionCardData;
   /** activity messages: tool name + outcome */
-  tool?: { name: string; ok?: boolean };
+  tool?: { name: string; ok?: boolean; detail?: string };
   /** screen messages: a frame of the bot's computer (base64 image) */
   png?: string;
   mime?: string;

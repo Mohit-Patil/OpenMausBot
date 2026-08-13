@@ -121,6 +121,50 @@ posixOnly("CodexDriver turns (fake app-server)", () => {
     expect((settled[0] as any).text).toBe("done from fake codex");
   });
 
+  it("keeps commentary separate from the final answer and completes web searches with query detail", async () => {
+    await create({ mode: "activity" });
+    await instance.adapter.sendTurn({ threadId: "t-activity", text: "research this" });
+    await recorder.until((e) => e.type === "turn.completed");
+
+    const deltas = recorder.events.filter(
+      (e: any) => e.type === "content.delta" && e.streamKind === "assistant_text",
+    );
+    expect(deltas.map((e: any) => ({ delta: e.delta, phase: e.phase }))).toEqual([
+      { delta: "Checking the ", phase: "commentary" },
+      { delta: "latest sources.", phase: "commentary" },
+      { delta: "Here is the final answer.", phase: "final_answer" },
+    ]);
+
+    const messages = recorder.events.filter(
+      (e: any) => e.type === "item.completed" && e.itemType === "assistant_text",
+    );
+    expect(messages.map((e: any) => ({ text: e.text, phase: e.phase }))).toEqual([
+      { text: "Checking the latest sources.", phase: "commentary" },
+      { text: "Here is the final answer.", phase: "final_answer" },
+    ]);
+
+    const webStarts = recorder.events.filter(
+      (e: any) => e.type === "item.started" && e.itemType === "tool" && e.title === "web_search",
+    );
+    expect(webStarts).toHaveLength(2);
+    expect(webStarts[0]).toMatchObject({ itemId: "w-action", detail: "compact activity UI" });
+
+    const webCompletions = recorder.events.filter(
+      (e: any) => e.type === "item.completed" && e.itemType === "tool" && String(e.itemId).startsWith("w-"),
+    );
+    expect(webCompletions).toHaveLength(2);
+    expect(webCompletions[0]).toMatchObject({
+      itemId: "w-action",
+      ok: true,
+      detail: "compact activity UI · Codex commentary phase",
+    });
+    expect(webCompletions[1]).toMatchObject({
+      itemId: "w-query",
+      ok: true,
+      detail: "web search fallback query",
+    });
+  });
+
   it("tries thread/resume with a cursor and reuses the thread id", async () => {
     await create({ mode: "resume" });
     const dump = join(scratch, "dump.json");

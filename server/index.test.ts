@@ -4,7 +4,7 @@
 // suite is deterministic with or without agent CLIs installed — and pins
 // the shadow-instance behavior end to end while it's at it.
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -173,5 +173,229 @@ describe("harness HTTP API", () => {
     const res = await api("GET", "/api/definitely-not-a-route");
     expect(res.status).toBe(404);
     expect(res.body.error).toContain("/api/definitely-not-a-route");
+  });
+});
+
+describe.skipIf(process.platform === "win32")("Codex activity event folding", () => {
+  const activityPort = 28_800 + Math.floor(Math.random() * 10_000);
+  const activityBase = `http://127.0.0.1:${activityPort}`;
+  const fakeCodex = join(SERVER_DIR, "testing", "fake-codex-app-server.ts");
+  let activityChild: ChildProcess;
+  let activityHome: string;
+  let activityStderr = "";
+
+  const activityApi = async (
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<{ status: number; body: any }> => {
+    const res = await fetch(`${activityBase}${path}`, {
+      method,
+      headers: body ? { "content-type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  const waitForActivityBot = async (
+    botId: string,
+    predicate: (bot: any) => boolean,
+    timeoutMs = 10_000,
+  ): Promise<any> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const current = await activityApi("GET", "/api/bots");
+      const bot = current.body.bots.find((entry: { id: string }) => entry.id === botId);
+      if (bot && predicate(bot)) return bot;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`timed out waiting for activity bot ${botId}. stderr:\n${activityStderr}`);
+  };
+
+  beforeAll(async () => {
+    activityHome = mkdtempSync(join(tmpdir(), "omb-activity-api-test-"));
+    mkdirSync(join(activityHome, ".openmausbot"), { recursive: true });
+    chmodSync(fakeCodex, 0o755);
+    writeFileSync(
+      join(activityHome, ".openmausbot", "config.json"),
+      JSON.stringify({
+        instances: {
+          codex: { driver: "codex", config: { cli: fakeCodex, fullAuto: false } },
+        },
+      }),
+    );
+
+    activityChild = spawn(process.execPath, [join(SERVER_DIR, "index.ts")], {
+      cwd: ROOT,
+      env: {
+        ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
+        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+        HOME: activityHome,
+        USERPROFILE: activityHome,
+        OMB_PORT: String(activityPort),
+        FAKE_CODEX_MODE: "activity",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    activityChild.stderr!.on("data", (c) => (activityStderr += c));
+
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      try {
+        const res = await fetch(`${activityBase}/api/health`);
+        if (res.ok) break;
+      } catch {
+        /* not up yet */
+      }
+      if (Date.now() > deadline) throw new Error(`activity server never came up. stderr:\n${activityStderr}`);
+      if (activityChild.exitCode !== null) {
+        throw new Error(`activity server exited ${activityChild.exitCode}. stderr:\n${activityStderr}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }, 30_000);
+
+  afterAll(async () => {
+    activityChild?.kill("SIGTERM");
+    await new Promise<void>((resolve) => {
+      if (!activityChild || activityChild.exitCode !== null) return resolve();
+      activityChild.on("close", () => resolve());
+      setTimeout(() => (activityChild.kill("SIGKILL"), resolve()), 5_000).unref?.();
+    });
+    rmSync(activityHome, { recursive: true, force: true });
+  });
+
+  it("persists commentary as activity and patches completed web-search rows", async () => {
+    const before = await activityApi("GET", "/api/bots");
+    const bot = before.body.bots[0];
+    const originalIds = new Set<string>(bot.messages.map((message: { id: string }) => message.id));
+
+    const sent = await activityApi("POST", `/api/bots/${bot.id}/messages`, { text: "research compact activity" });
+    expect(sent.status).toBe(202);
+
+    let settled: any = null;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const current = await activityApi("GET", "/api/bots");
+      const candidate = current.body.bots.find((entry: { id: string }) => entry.id === bot.id);
+      if (!candidate.busy && candidate.messages.some((message: any) => message.text === "Here is the final answer.")) {
+        settled = candidate;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(settled, activityStderr).not.toBeNull();
+
+    const produced = settled.messages.filter(
+      (message: any) => !originalIds.has(message.id) && message.role === "bot",
+    );
+    const commentary = produced.find((message: any) => message.text === "Checking the latest sources.");
+    const finalAnswer = produced.find((message: any) => message.text === "Here is the final answer.");
+    expect(commentary).toMatchObject({ kind: "activity" });
+    expect(finalAnswer).toMatchObject({ kind: "text" });
+    expect(commentary.turnId).toBeTruthy();
+    expect(produced.every((message: any) => message.turnId === commentary.turnId)).toBe(true);
+    expect(commentary.turnStartedAt).toEqual(expect.any(Number));
+    expect(produced.every((message: any) => message.turnStartedAt === commentary.turnStartedAt)).toBe(true);
+
+    const searches = produced.filter((message: any) => message.tool?.name === "web_search");
+    expect(searches).toHaveLength(2);
+    expect(searches[0].tool).toEqual({
+      name: "web_search",
+      ok: true,
+      detail: "compact activity UI · Codex commentary phase",
+    });
+    expect(searches[1].tool).toEqual({
+      name: "web_search",
+      ok: true,
+      detail: "web search fallback query",
+    });
+    const activity = produced.filter((message: any) => message.kind === "activity");
+    expect(activity.every((message: any) => typeof message.completedAt === "number")).toBe(true);
+    expect(activity.every((message: any) => message.completedAt >= message.turnStartedAt)).toBe(true);
+  });
+
+  it("scopes provider-local tool IDs by thread and turn during concurrent activity", async () => {
+    const before = await activityApi("GET", "/api/bots");
+    const first = before.body.bots[0];
+    const created = await activityApi("POST", "/api/bots");
+    expect(created.status).toBe(201);
+    const second = created.body.bot;
+    const originalIds = new Map<string, Set<string>>([
+      [first.id, new Set(first.messages.map((message: any) => message.id))],
+      [second.id, new Set(second.messages.map((message: any) => message.id))],
+    ]);
+
+    const sends = await Promise.all([
+      activityApi("POST", `/api/bots/${first.id}/messages`, { text: "[collision] first concurrent turn" }),
+      activityApi("POST", `/api/bots/${second.id}/messages`, { text: "[collision] second concurrent turn" }),
+    ]);
+    expect(sends.map((send) => send.status)).toEqual([202, 202]);
+
+    const settled = await Promise.all([
+      waitForActivityBot(
+        first.id,
+        (bot) => !bot.busy && bot.messages.some((message: any) => message.text === "Here is the final answer."),
+      ),
+      waitForActivityBot(
+        second.id,
+        (bot) => !bot.busy && bot.messages.some((message: any) => message.text === "Here is the final answer."),
+      ),
+    ]);
+
+    for (const bot of settled) {
+      const produced = bot.messages.filter((message: any) => !originalIds.get(bot.id)!.has(message.id));
+      const command = produced.find((message: any) => message.tool?.name === "ls -la");
+      expect(command).toMatchObject({ tool: { name: "ls -la", ok: true } });
+      expect(command.completedAt).toEqual(expect.any(Number));
+
+      const enrichedSearch = produced.find(
+        (message: any) => message.tool?.detail === "compact activity UI · Codex commentary phase",
+      );
+      expect(enrichedSearch).toMatchObject({ tool: { name: "web_search", ok: true } });
+      expect(
+        produced.filter((message: any) => message.tool).every((message: any) => message.tool.ok !== undefined),
+      ).toBe(true);
+    }
+  });
+
+  it("settles a pending tool as failed from a failed turn outcome", async () => {
+    const created = await activityApi("POST", "/api/bots");
+    const bot = created.body.bot;
+    const originalIds = new Set<string>(bot.messages.map((message: any) => message.id));
+
+    const sent = await activityApi("POST", `/api/bots/${bot.id}/messages`, { text: "[pending-tool-failure]" });
+    expect(sent.status).toBe(202);
+    const settled = await waitForActivityBot(bot.id, (candidate) => !candidate.busy);
+    const command = settled.messages.find(
+      (message: any) => !originalIds.has(message.id) && message.tool?.name === "ls -la",
+    );
+
+    expect(command).toMatchObject({ tool: { name: "ls -la", ok: false } });
+    expect(command.turnStartedAt).toEqual(expect.any(Number));
+    expect(command.completedAt).toEqual(expect.any(Number));
+    expect(command.completedAt).toBeGreaterThanOrEqual(command.turnStartedAt);
+  });
+
+  it("settles a pending tool as failed when its turn is interrupted", async () => {
+    const created = await activityApi("POST", "/api/bots");
+    const bot = created.body.bot;
+    const originalIds = new Set<string>(bot.messages.map((message: any) => message.id));
+
+    const sent = await activityApi("POST", `/api/bots/${bot.id}/messages`, { text: "[pending-tool-interrupt]" });
+    expect(sent.status).toBe(202);
+    await waitForActivityBot(
+      bot.id,
+      (candidate) => candidate.busy && candidate.messages.some((message: any) => message.tool?.name === "ls -la"),
+    );
+    const interrupted = await activityApi("POST", `/api/bots/${bot.id}/interrupt`);
+    expect(interrupted.status).toBe(200);
+
+    const settled = await waitForActivityBot(bot.id, (candidate) => !candidate.busy);
+    const command = settled.messages.find(
+      (message: any) => !originalIds.has(message.id) && message.tool?.name === "ls -la",
+    );
+    expect(command).toMatchObject({ tool: { name: "ls -la", ok: false } });
+    expect(command.completedAt).toEqual(expect.any(Number));
   });
 });

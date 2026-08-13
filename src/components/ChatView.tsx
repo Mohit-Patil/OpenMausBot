@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowDown, Check, Loader2, Monitor, Square, X } from "lucide-react";
+import { ArrowDown, Loader2, Monitor, Square } from "lucide-react";
 import { useStore, formatTime, type Bot, type Message } from "@/state/store";
 import { MausAvatar } from "./Avatar";
 import { stateForBot } from "@/lib/mascot";
@@ -8,6 +8,8 @@ import { OptionCard } from "./OptionCard";
 import { Composer } from "./Composer";
 import { ModelPicker } from "./ModelPicker";
 import { cn } from "@/lib/cn";
+import { projectChatItems } from "@/lib/chat-items";
+import { ActivityDisclosure } from "./ActivityDisclosure";
 
 /** Long user messages collapse behind a fade so pasted walls of text don't
  * bury the conversation; bots get full markdown. */
@@ -44,32 +46,6 @@ function Bubble({ message }: { message: Message }) {
         ) : (
           <ChatMarkdown text={text} />
         )}
-      </div>
-    </div>
-  );
-}
-
-/** A tool run: spinner while live, check/cross once settled. */
-function ActivityChip({ message }: { message: Message }) {
-  const tool = message.tool;
-  if (!tool) return null;
-  const failed = tool.ok === false;
-  return (
-    <div className="flex justify-start">
-      <div
-        className={cn(
-          "flex items-center gap-2 rounded-full border border-hairline/40 bg-panel px-3 py-1.5 text-[13px]",
-          failed ? "text-danger" : "text-ink-secondary",
-        )}
-      >
-        {tool.ok === undefined ? (
-          <Loader2 size={13} className="animate-spin" />
-        ) : failed ? (
-          <X size={13} />
-        ) : (
-          <Check size={13} className="text-success" />
-        )}
-        <span className="max-w-[480px] truncate font-mono">{tool.name}</span>
       </div>
     </div>
   );
@@ -118,6 +94,8 @@ export function ChatView({ bot }: { bot: Bot }) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const streaming = state.streaming[bot.threadId];
+  const activeTurn = state.activeTurns[bot.threadId];
+  const liveCommentary = state.commentary[bot.threadId];
   const provisioning = state.provisioning[bot.id];
   const mascotMotion = state.mascotMotion?.botId === bot.id ? state.mascotMotion : null;
 
@@ -144,6 +122,13 @@ export function ChatView({ bot }: { bot: Bot }) {
   };
 
   const first = bot.messages[0];
+  const chatItems = projectChatItems(bot.messages);
+  const activeTurnAlreadyRendered = Boolean(
+    activeTurn && chatItems.some((item) => item.kind === "activity-group" && item.turnId === activeTurn.id),
+  );
+  const activeTurnMessages = activeTurn
+    ? bot.messages.filter((message) => message.kind === "activity" && message.turnId === activeTurn.id)
+    : [];
 
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col bg-app">
@@ -222,30 +207,64 @@ export function ChatView({ bot }: { bot: Bot }) {
               Today {formatTime(first.at)}
             </div>
           )}
-          {bot.messages.map((m) => {
+          {chatItems.map((item) => {
+            if (item.kind === "activity-group") {
+              const active = activeTurn && item.turnId === activeTurn.id ? activeTurn : undefined;
+              const commentary = liveCommentary && item.turnId === liveCommentary.turnId ? liveCommentary : undefined;
+              return (
+                <ActivityDisclosure
+                  key={item.turnId ?? item.key}
+                  messages={item.messages}
+                  startAt={item.startAt}
+                  endAt={item.endAt}
+                  active={active}
+                  liveCommentary={commentary}
+                />
+              );
+            }
+            const m = item.message;
             switch (m.kind) {
               case "options":
                 return <OptionCard key={m.id} botId={bot.id} message={m} />;
               case "activity":
-                return <ActivityChip key={m.id} message={m} />;
+                return (
+                  <ActivityDisclosure
+                    key={m.id}
+                    messages={[m]}
+                    startAt={m.at}
+                    endAt={m.at}
+                    active={activeTurn && m.turnId === activeTurn.id ? activeTurn : undefined}
+                    liveCommentary={liveCommentary && m.turnId === liveCommentary.turnId ? liveCommentary : undefined}
+                  />
+                );
               case "screen":
                 return m.png ? <ScreenFrame key={m.id} png={m.png} mime={m.mime} /> : null;
               default:
                 return <Bubble key={m.id} message={m} />;
             }
           })}
-          {provisioning && (
-            <div className="flex justify-start">
-              <div className="flex items-center gap-2 rounded-full border border-hairline/40 bg-panel px-3 py-1.5 text-[13px] text-ink-secondary">
-                <Loader2 size={13} className="animate-spin" />
-                Setting up this bot's computer…
-              </div>
-            </div>
+          {provisioning && !activeTurn && (
+            <ActivityDisclosure
+              messages={[]}
+              startAt={Date.now()}
+              endAt={Date.now()}
+              statusOverride="Setting up this bot's computer…"
+            />
+          )}
+          {activeTurn && !activeTurnAlreadyRendered && (
+            <ActivityDisclosure
+              key={activeTurn.id}
+              messages={activeTurnMessages}
+              startAt={activeTurn.startedAt}
+              endAt={Date.now()}
+              active={activeTurn}
+              liveCommentary={liveCommentary?.turnId === activeTurn.id ? liveCommentary : undefined}
+            />
           )}
           {streaming ? (
             <StreamingBubble text={streaming} />
           ) : (
-            bot.busy && (
+            bot.busy && !activeTurn && (
               <div className="flex justify-start">
                 <div className="flex items-center gap-2.5 rounded-2xl bg-raised px-4 py-3">
                   <span className="flex items-center gap-1.5">

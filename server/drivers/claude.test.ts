@@ -84,6 +84,8 @@ posixOnly("ClaudeDriver turns (fake CLI)", () => {
       "item.started", // tool tu-1
       "thread.token-usage.updated",
       "item.completed", // tool tu-1 result
+      "content.delta",
+      "item.completed", // final assistant_text
       "turn.completed",
     ]);
     expect(recorder.events.every((e) => e.turnId === turnId && e.provider === "claudeAgent")).toBe(true);
@@ -92,26 +94,43 @@ posixOnly("ClaudeDriver turns (fake CLI)", () => {
     expect(usage).toMatchObject({ input: 12, output: 5 }); // input + cache_read
     const done = recorder.events.at(-1)!;
     expect(done).toMatchObject({ type: "turn.completed", ok: true, cost: 0.01 });
+    const assistantText = recorder.events.filter(
+      (e: any) => e.type === "content.delta" || (e.type === "item.completed" && e.itemType === "assistant_text"),
+    );
+    expect(assistantText.map((e: any) => ({ text: e.delta ?? e.text, phase: e.phase }))).toEqual([
+      { text: "hello from fake claude", phase: "commentary" },
+      { text: "hello from fake claude", phase: "commentary" },
+      { text: "final from fake claude", phase: "final_answer" },
+      { text: "final from fake claude", phase: "final_answer" },
+    ]);
     expect(instance.adapter.hasSession("t-happy")).toBe(false);
   });
 
-  it("streams partial-message text deltas without re-emitting the whole message", async () => {
+  it("classifies streamed tool-preface text as commentary and final text as the answer", async () => {
     await create("stream");
     await instance.adapter.sendTurn({ threadId: "t-stream", text: "hi" });
     await recorder.until((e) => e.type === "turn.completed");
 
     const deltas = recorder.events.filter((e) => e.type === "content.delta");
     const text = deltas.filter((d: any) => d.streamKind === "assistant_text");
-    // two streamed chunks, and NO third full-text fallback delta after them
-    expect(text.map((d: any) => d.delta)).toEqual(["hello from ", "fake claude"]);
+    // Original token chunking survives classification, and neither settled
+    // whole-message frame gets re-emitted as a duplicate delta.
+    expect(text.map((d: any) => ({ delta: d.delta, phase: d.phase }))).toEqual([
+      { delta: "hello from ", phase: "commentary" },
+      { delta: "fake claude", phase: "commentary" },
+      { delta: "final from ", phase: "final_answer" },
+      { delta: "fake claude", phase: "final_answer" },
+    ]);
     // subagent narration (parent_tool_use_id) never surfaces
     expect(text.some((d: any) => d.delta.includes("SUBAGENT"))).toBe(false);
     // reasoning streams on its own kind
     expect(deltas.some((d: any) => d.streamKind === "reasoning_text" && d.delta === "hmm")).toBe(true);
-    // the settled message still lands exactly once
+    // Each settled message lands once with the same phase as its deltas.
     const settled = recorder.events.filter((e: any) => e.type === "item.completed" && e.itemType === "assistant_text");
-    expect(settled).toHaveLength(1);
-    expect((settled[0] as any).text).toBe("hello from fake claude");
+    expect(settled.map((e: any) => ({ text: e.text, phase: e.phase }))).toEqual([
+      { text: "hello from fake claude", phase: "commentary" },
+      { text: "final from fake claude", phase: "final_answer" },
+    ]);
   });
 
   it("sends the prompt over stdin, never argv, and strips identity env vars", async () => {

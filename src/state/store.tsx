@@ -29,10 +29,16 @@ export interface Message {
   id: string;
   role: "bot" | "user";
   kind: "text" | "options" | "activity" | "screen";
+  /** Provider turn that produced this message. Older saved transcripts omit it. */
+  turnId?: string;
+  /** Provider turn start, retained so completed activity keeps its live duration. */
+  turnStartedAt?: number;
+  /** Time this activity settled; older transcripts may only have `at`. */
+  completedAt?: number;
   text?: string;
   card?: OptionCardData;
   /** activity messages: tool name + outcome */
-  tool?: { name: string; ok?: boolean };
+  tool?: { name: string; ok?: boolean; detail?: string };
   /** screen messages: a frame of the bot's computer (base64) */
   png?: string;
   mime?: string;
@@ -61,6 +67,20 @@ export interface Bot {
   pinned?: boolean;
   hidden?: boolean;
   messages: Message[];
+}
+
+export type TurnStage = "thinking" | "tool" | "commentary" | "answering";
+
+export interface ActiveTurn {
+  id: string;
+  startedAt: number;
+  stage: TurnStage;
+  currentTool?: string;
+}
+
+export interface LiveCommentary {
+  turnId: string;
+  text: string;
 }
 
 /** GET /api/config — configured flags only; secrets are never echoed. */
@@ -97,6 +117,10 @@ interface AppState {
   appSettingsOpen: boolean;
   /** in-flight assistant text per threadId (content.delta fold) */
   streaming: Record<string, string>;
+  /** Current provider turn, used by the compact activity disclosure. */
+  activeTurns: Record<string, ActiveTurn>;
+  /** In-flight progress narration; it belongs inside activity, not a chat bubble. */
+  commentary: Record<string, LiveCommentary>;
   /** latest live frame of a bot's computer, per botId */
   screens: Record<string, { png: string; mime: string }>;
   /** bots whose cloud computer is being provisioned */
@@ -128,6 +152,11 @@ type Action =
   | { type: "messagePatched"; threadId: string; message: Message }
   | { type: "streamDelta"; threadId: string; delta: string }
   | { type: "streamClear"; threadId: string }
+  | { type: "turnStarted"; threadId: string; turnId: string; at: number }
+  | { type: "turnStage"; threadId: string; turnId?: string; stage: TurnStage; currentTool?: string; at: number }
+  | { type: "commentaryDelta"; threadId: string; turnId: string; delta: string }
+  | { type: "commentaryClear"; threadId: string }
+  | { type: "turnCompleted"; threadId: string }
   | { type: "screenFrame"; botId: string; png: string; mime: string }
   | { type: "provisioning"; botId: string; on: boolean }
   | { type: "setModel"; botId: string; selection: ModelSelection }
@@ -252,7 +281,14 @@ function reducer(state: AppState, action: Action): AppState {
             : action.message.role === "bot" && action.message.kind === "text"
               ? "blink"
               : null;
-      const animated = motion ? withMascotMotion(next, bot.id, motion) : next;
+      let animated = motion ? withMascotMotion(next, bot.id, motion) : next;
+      // A settled commentary activity replaces its in-flight copy inside the
+      // disclosure, just as a settled answer replaces the streaming bubble.
+      if (action.message.kind === "activity" && action.message.text) {
+        const { [action.threadId]: _, ...commentary } = animated.commentary;
+        const { [action.threadId]: __, ...streaming } = animated.streaming;
+        animated = { ...animated, commentary, streaming };
+      }
       // a settled assistant bubble replaces the in-flight stream
       if (action.message.role === "bot" && action.message.kind === "text") {
         const { [action.threadId]: _, ...rest } = animated.streaming;
@@ -288,6 +324,59 @@ function reducer(state: AppState, action: Action): AppState {
     case "streamClear": {
       const { [action.threadId]: _, ...rest } = state.streaming;
       return { ...state, streaming: rest };
+    }
+    case "turnStarted":
+      return {
+        ...state,
+        activeTurns: {
+          ...state.activeTurns,
+          [action.threadId]: {
+            id: action.turnId,
+            startedAt: action.at,
+            stage: "thinking",
+          },
+        },
+      };
+    case "turnStage": {
+      const active =
+        state.activeTurns[action.threadId] ??
+        (action.turnId
+          ? { id: action.turnId, startedAt: action.at, stage: action.stage }
+          : undefined);
+      if (!active || (action.turnId && active.id !== action.turnId)) return state;
+      return {
+        ...state,
+        activeTurns: {
+          ...state.activeTurns,
+          [action.threadId]: {
+            ...active,
+            stage: action.stage,
+            currentTool: action.currentTool,
+          },
+        },
+      };
+    }
+    case "commentaryDelta": {
+      const previous = state.commentary[action.threadId];
+      return {
+        ...state,
+        commentary: {
+          ...state.commentary,
+          [action.threadId]: {
+            turnId: action.turnId,
+            text: previous?.turnId === action.turnId ? previous.text + action.delta : action.delta,
+          },
+        },
+      };
+    }
+    case "commentaryClear": {
+      const { [action.threadId]: _, ...rest } = state.commentary;
+      return { ...state, commentary: rest };
+    }
+    case "turnCompleted": {
+      const { [action.threadId]: _, ...activeTurns } = state.activeTurns;
+      const { [action.threadId]: __, ...commentary } = state.commentary;
+      return { ...state, activeTurns, commentary };
     }
     case "screenFrame":
       return {
@@ -371,6 +460,8 @@ const initialState: AppState = {
   computerOpen: false,
   appSettingsOpen: false,
   streaming: {},
+  activeTurns: {},
+  commentary: {},
   screens: {},
   provisioning: {},
   connected: false,
@@ -585,10 +676,39 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         case "runtime": {
           const event = frame.event;
-          if (event.type === "content.delta" && event.streamKind === "assistant_text") {
-            rawDispatch({ type: "streamDelta", threadId: event.threadId, delta: event.delta });
+          const eventAt = Number.isFinite(Date.parse(event.createdAt)) ? Date.parse(event.createdAt) : Date.now();
+          if (event.type === "turn.started" && event.turnId) {
+            rawDispatch({ type: "turnStarted", threadId: event.threadId, turnId: event.turnId, at: eventAt });
+          } else if (event.type === "content.delta" && event.streamKind === "reasoning_text") {
+            rawDispatch({ type: "turnStage", threadId: event.threadId, turnId: event.turnId, stage: "thinking", at: eventAt });
+          } else if (event.type === "content.delta" && event.streamKind === "assistant_text") {
+            if (event.phase === "commentary" && event.turnId) {
+              rawDispatch({ type: "turnStage", threadId: event.threadId, turnId: event.turnId, stage: "commentary", at: eventAt });
+              rawDispatch({ type: "commentaryDelta", threadId: event.threadId, turnId: event.turnId, delta: event.delta });
+            } else {
+              rawDispatch({ type: "turnStage", threadId: event.threadId, turnId: event.turnId, stage: "answering", at: eventAt });
+              rawDispatch({ type: "commentaryClear", threadId: event.threadId });
+              rawDispatch({ type: "streamDelta", threadId: event.threadId, delta: event.delta });
+            }
+          } else if (event.type === "item.started" && event.itemType === "tool") {
+            rawDispatch({
+              type: "turnStage",
+              threadId: event.threadId,
+              turnId: event.turnId,
+              stage: "tool",
+              currentTool: event.title,
+              at: eventAt,
+            });
+          } else if (event.type === "item.completed" && event.itemType === "tool") {
+            rawDispatch({ type: "turnStage", threadId: event.threadId, turnId: event.turnId, stage: "thinking", at: eventAt });
+          } else if (
+            (event.type === "item.started" || event.type === "item.updated") &&
+            event.itemType === "reasoning"
+          ) {
+            rawDispatch({ type: "turnStage", threadId: event.threadId, turnId: event.turnId, stage: "thinking", at: eventAt });
           } else if (event.type === "turn.completed") {
             rawDispatch({ type: "streamClear", threadId: event.threadId });
+            rawDispatch({ type: "turnCompleted", threadId: event.threadId });
           }
           break;
         }

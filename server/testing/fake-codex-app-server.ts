@@ -4,11 +4,16 @@
 // initialize/thread/turn handshake, then plays a scripted turn. Like the
 // real app-server, it never exits on its own — the driver kills it.
 //
-//   FAKE_CODEX_MODE   happy (default) | approval | resume | stream
+//   FAKE_CODEX_MODE   happy (default) | activity | approval | resume | stream
 //   FAKE_CODEX_DUMP   path to write {argv, env, calls, decision} as JSON
 //
 // Keep this file dependency-free — it runs as a bare `node` subprocess.
 import { writeFileSync } from "node:fs";
+
+if (process.argv.includes("--version")) {
+  process.stdout.write("codex-cli 0.0.0-fake\n");
+  process.exit(0);
+}
 
 const mode = process.env.FAKE_CODEX_MODE ?? "happy";
 const calls: Array<{ method: string; params: unknown }> = [];
@@ -28,15 +33,53 @@ const dump = () => {
 
 const finishTurn = () => {
   notify("item/completed", { item: { id: "i1", type: "commandExecution", status: "completed" } });
-  if (mode === "stream") {
-    // token deltas, then the whole message — the driver must not double-emit
-    notify("item/agentMessage/delta", { itemId: "m1", delta: "done from " });
-    notify("item/agentMessage/delta", { itemId: "m1", delta: "fake codex" });
+  if (mode === "activity") {
+    notify("item/started", { item: { id: "m-commentary", type: "agentMessage", phase: "commentary" } });
+    notify("item/agentMessage/delta", { itemId: "m-commentary", delta: "Checking the " });
+    notify("item/agentMessage/delta", { itemId: "m-commentary", delta: "latest sources." });
+    // Completion intentionally omits phase: the driver must remember the
+    // item/started metadata and propagate it to both canonical event shapes.
+    notify("item/completed", {
+      item: { id: "m-commentary", type: "agentMessage", text: "Checking the latest sources." },
+    });
+
+    notify("item/started", {
+      item: { id: "w-action", type: "webSearch", query: "compact activity UI" },
+    });
+    notify("item/completed", {
+      item: {
+        id: "w-action",
+        type: "webSearch",
+        status: "completed",
+        action: { queries: ["compact activity UI", "Codex commentary phase"] },
+      },
+    });
+    notify("item/started", { item: { id: "w-query", type: "webSearch" } });
+    notify("item/completed", {
+      item: { id: "w-query", type: "webSearch", status: "completed", query: "web search fallback query" },
+    });
+
+    notify("item/started", { item: { id: "m-final", type: "agentMessage", phase: "final_answer" } });
+    notify("item/agentMessage/delta", { itemId: "m-final", delta: "Here is the final answer." });
+    notify("item/completed", {
+      item: { id: "m-final", type: "agentMessage", text: "Here is the final answer." },
+    });
+  } else {
+    if (mode === "stream") {
+      // token deltas, then the whole message — the driver must not double-emit
+      notify("item/agentMessage/delta", { itemId: "m1", delta: "done from " });
+      notify("item/agentMessage/delta", { itemId: "m1", delta: "fake codex" });
+    }
+    notify("item/completed", { item: { id: "m1", type: "agentMessage", text: "done from fake codex" } });
   }
-  notify("item/completed", { item: { id: "m1", type: "agentMessage", text: "done from fake codex" } });
   notify("thread/tokenUsage/updated", { tokenUsage: { total: { inputTokens: 7, outputTokens: 3 } } });
   dump();
   notify("turn/completed", { turn: { status: "completed" } });
+};
+
+const failTurnWithPendingTool = () => {
+  dump();
+  notify("turn/completed", { turn: { status: "failed", error: { message: "scripted pending-tool failure" } } });
 };
 
 let buf = "";
@@ -84,7 +127,22 @@ process.stdin.on("data", (chunk) => {
           out({ jsonrpc: "2.0", id: 100, method: "execCommandApproval", params: { command: "rm -rf scratch" } });
           // turn continues from the approval response handler above
         } else {
-          finishTurn();
+          const turnText = Array.isArray(msg.params?.input)
+            ? msg.params.input.map((part: any) => part?.text ?? "").join("\n")
+            : "";
+          if (turnText.includes("[pending-tool-failure]")) {
+            setTimeout(failTurnWithPendingTool, 25);
+          } else {
+            // Test hooks keep the first provider-local `i1` pending long
+            // enough for another thread to emit its own `i1`, or for the
+            // harness interrupt endpoint to terminate this process.
+            const delay = turnText.includes("[collision]")
+              ? 500
+              : turnText.includes("[pending-tool-interrupt]")
+                ? 5_000
+                : 0;
+            setTimeout(finishTurn, delay);
+          }
         }
         break;
       default:

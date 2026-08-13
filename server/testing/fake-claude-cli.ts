@@ -59,7 +59,9 @@ process.stdin.on("end", () => {
   }
 
   if (mode === "stream") {
-    const delta = (d: unknown) => out({ type: "stream_event", event: { type: "content_block_delta", delta: d } });
+    const event = (event: unknown) => out({ type: "stream_event", event });
+    const delta = (d: unknown) => event({ type: "content_block_delta", delta: d });
+    event({ type: "content_block_start", content_block: { type: "text", text: "" } });
     delta({ type: "thinking_delta", thinking: "hmm" });
     delta({ type: "text_delta", text: "hello from " });
     delta({ type: "text_delta", text: "fake claude" });
@@ -69,6 +71,10 @@ process.stdin.on("end", () => {
       parent_tool_use_id: "task-1",
       event: { type: "content_block_delta", delta: { type: "text_delta", text: "SUBAGENT NOISE" } },
     });
+    // The tool block is the first point where the streamed text can be
+    // classified as commentary rather than a final answer.
+    event({ type: "content_block_start", content_block: { type: "tool_use", id: "tu-1", name: "Bash" } });
+    event({ type: "message_delta", delta: { stop_reason: "tool_use" } });
   }
 
   out({
@@ -82,6 +88,17 @@ process.stdin.on("end", () => {
     },
   });
   out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tu-1", is_error: false }] } });
+  if (mode === "stream") {
+    const event = (event: unknown) => out({ type: "stream_event", event });
+    event({ type: "content_block_start", content_block: { type: "text", text: "" } });
+    event({ type: "content_block_delta", delta: { type: "text_delta", text: "final from " } });
+    event({ type: "content_block_delta", delta: { type: "text_delta", text: "fake claude" } });
+    event({ type: "message_delta", delta: { stop_reason: "end_turn" } });
+  }
+  out({
+    type: "assistant",
+    message: { content: [{ type: "text", text: "final from fake claude" }] },
+  });
   out({ type: "result", is_error: false, stop_reason: "end_turn", total_cost_usd: 0.01 });
   process.exit(0);
 });

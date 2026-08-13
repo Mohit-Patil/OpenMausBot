@@ -299,10 +299,20 @@ export const ClaudeDriver = {
                 active.delete(threadId);
                 emit({ ...base(threadId, turnId), type: "turn.completed", ok, stopReason, cost });
             };
-            // token streaming: true while --include-partial-messages is delivering
-            // text deltas for the current assistant message, so the whole-message
-            // frame that follows doesn't re-emit the same text as one big delta
+            // Claude only reveals whether an assistant message invokes a tool after
+            // it has started streaming the message's text. Hold those early chunks
+            // until a tool block / stop reason (or the settled assistant frame)
+            // classifies the whole message, then preserve their original chunking.
             let sawStreamDelta = false;
+            let streamPhase;
+            let pendingStreamText = [];
+            const flushStreamText = (phase) => {
+                streamPhase = phase;
+                for (const delta of pendingStreamText) {
+                    emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta, phase });
+                }
+                pendingStreamText = [];
+            };
             const handleLine = (line) => {
                 let o;
                 try {
@@ -327,12 +337,25 @@ export const ClaudeDriver = {
                         if (o.parent_tool_use_id)
                             break;
                         const ev = o.event ?? {};
+                        if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+                            flushStreamText("commentary");
+                            break;
+                        }
+                        if (ev.type === "message_delta" && typeof ev.delta?.stop_reason === "string") {
+                            flushStreamText(ev.delta.stop_reason === "tool_use" ? "commentary" : "final_answer");
+                            break;
+                        }
                         if (ev.type !== "content_block_delta")
                             break;
                         const d = ev.delta ?? {};
                         if (d.type === "text_delta" && typeof d.text === "string" && d.text) {
                             sawStreamDelta = true;
-                            emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta: d.text });
+                            if (streamPhase) {
+                                emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta: d.text, phase: streamPhase });
+                            }
+                            else {
+                                pendingStreamText.push(d.text);
+                            }
                         }
                         else if (d.type === "thinking_delta" && typeof d.thinking === "string" && d.thinking) {
                             emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "reasoning_text", delta: d.thinking });
@@ -341,16 +364,23 @@ export const ClaudeDriver = {
                     }
                     case "assistant": {
                         const msg = o.message ?? {};
+                        const contentBlocks = Array.isArray(msg.content) ? msg.content : [];
+                        const phase = contentBlocks.some((b) => b?.type === "tool_use")
+                            ? "commentary"
+                            : "final_answer";
                         const text = firstText(msg.content);
                         if (text.trim()) {
+                            flushStreamText(phase);
                             // fallback delta for CLIs/paths that never streamed the block
                             if (!sawStreamDelta) {
-                                emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta: text });
+                                emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta: text, phase });
                             }
-                            sawStreamDelta = false;
-                            emit({ ...base(threadId, turnId), type: "item.completed", itemType: "assistant_text", text });
+                            emit({ ...base(threadId, turnId), type: "item.completed", itemType: "assistant_text", text, phase });
                         }
-                        for (const b of Array.isArray(msg.content) ? msg.content : []) {
+                        sawStreamDelta = false;
+                        streamPhase = undefined;
+                        pendingStreamText = [];
+                        for (const b of contentBlocks) {
                             if (b.type === "tool_use") {
                                 emit({ ...base(threadId, turnId), type: "item.started", itemType: "tool", itemId: b.id, title: b.name });
                             }

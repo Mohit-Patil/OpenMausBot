@@ -82,7 +82,7 @@ function askBotAndWait(targetBotId, message, depth) {
         const unsub = bus.subscribe((e) => {
             if (e.threadId !== threadId)
                 return;
-            if (e.type === "item.completed" && e.itemType === "assistant_text") {
+            if (e.type === "item.completed" && e.itemType === "assistant_text" && e.phase !== "commentary") {
                 text += (text ? "\n" : "") + e.text;
             }
             else if (e.type === "turn.completed") {
@@ -120,19 +120,58 @@ function broadcast(payload) {
 // ── server-side event folding (upstream's ingestion worker, miniature) ──
 // The canonical stream is the source of truth; the persisted transcript
 // and every client view are projections of it.
-const toolMessageByItem = new Map(); // itemId -> messageId
+/** Provider item IDs are only local to their native turn. Scope them before
+ * indexing so two concurrent Codex/Claude processes can both emit e.g. `i1`
+ * without stealing each other's persisted activity row. */
+function turnScopeKey(event) {
+    return JSON.stringify([
+        event.provider,
+        event.providerInstanceId ?? "",
+        event.threadId,
+        event.turnId ?? "",
+    ]);
+}
+function itemScopeKey(event) {
+    return event.itemId ? JSON.stringify([turnScopeKey(event), event.itemId]) : null;
+}
+function eventTimestamp(event) {
+    const timestamp = Date.parse(event.createdAt);
+    return Number.isFinite(timestamp) ? timestamp : Date.now();
+}
+const turnStartedAtByTurn = new Map();
+const toolMessageByItem = new Map(); // scoped item key -> messageId
+const pendingToolByMessage = new Map();
 const askMessageByRequest = new Map(); // requestId -> messageId
+function forgetPendingTool(messageId) {
+    const pending = pendingToolByMessage.get(messageId);
+    if (pending?.itemKey && toolMessageByItem.get(pending.itemKey) === messageId) {
+        toolMessageByItem.delete(pending.itemKey);
+    }
+    pendingToolByMessage.delete(messageId);
+}
 bus.subscribe((event) => {
     broadcast({ kind: "runtime", event });
     const bot = store.botByThread(event.threadId);
     if (!bot)
         return;
+    const eventAt = eventTimestamp(event);
+    const turnKey = turnScopeKey(event);
+    if (event.type === "turn.started")
+        turnStartedAtByTurn.set(turnKey, eventAt);
     const pushMessage = (m) => {
-        const message = store.appendMessage(event.threadId, m);
+        const turnStartedAt = turnStartedAtByTurn.get(turnKey);
+        const message = store.appendMessage(event.threadId, {
+            ...m,
+            at: eventAt,
+            turnId: event.turnId,
+            ...(turnStartedAt === undefined ? {} : { turnStartedAt }),
+        });
         broadcast({ kind: "message", threadId: event.threadId, message });
         return message;
     };
     switch (event.type) {
+        case "turn.started":
+            break;
         case "session.started":
             if (event.sessionId && event.providerInstanceId) {
                 store.setResumeCursor(bot.id, event.providerInstanceId, event.sessionId);
@@ -140,17 +179,32 @@ bus.subscribe((event) => {
             break;
         case "item.completed":
             if (event.itemType === "assistant_text") {
-                pushMessage({ role: "bot", kind: "text", text: event.text });
+                pushMessage({
+                    role: "bot",
+                    kind: event.phase === "commentary" ? "activity" : "text",
+                    text: event.text,
+                    completedAt: eventAt,
+                });
             }
             else if (event.itemType === "tool" && event.itemId) {
-                const messageId = toolMessageByItem.get(event.itemId);
+                const itemKey = itemScopeKey(event);
+                const messageId = itemKey ? toolMessageByItem.get(itemKey) : undefined;
                 if (messageId) {
-                    const patched = store.patchMessage(event.threadId, messageId, {
-                        tool: { name: store.messagesFor(event.threadId).find((m) => m.id === messageId)?.tool?.name ?? "tool", ok: event.ok },
+                    const pending = pendingToolByMessage.get(messageId);
+                    const threadId = pending?.threadId ?? event.threadId;
+                    const existing = store.messagesFor(threadId).find((m) => m.id === messageId);
+                    const detail = event.detail ?? existing?.tool?.detail;
+                    const patched = store.patchMessage(threadId, messageId, {
+                        tool: {
+                            name: existing?.tool?.name ?? "tool",
+                            ok: event.ok,
+                            ...(detail ? { detail } : {}),
+                        },
+                        completedAt: eventAt,
                     });
                     if (patched)
-                        broadcast({ kind: "message.patch", threadId: event.threadId, message: patched });
-                    toolMessageByItem.delete(event.itemId);
+                        broadcast({ kind: "message.patch", threadId, message: patched });
+                    forgetPendingTool(messageId);
                 }
                 // the bot just finished acting — refresh its screen preview now
                 pokeScreenPoller(bot.id);
@@ -158,9 +212,19 @@ bus.subscribe((event) => {
             break;
         case "item.started":
             if (event.itemType === "tool") {
-                const message = pushMessage({ role: "bot", kind: "activity", tool: { name: event.title ?? "tool" } });
-                if (event.itemId)
-                    toolMessageByItem.set(event.itemId, message.id);
+                const message = pushMessage({
+                    role: "bot",
+                    kind: "activity",
+                    tool: { name: event.title ?? "tool", ...(event.detail ? { detail: event.detail } : {}) },
+                });
+                const itemKey = itemScopeKey(event) ?? undefined;
+                if (itemKey)
+                    toolMessageByItem.set(itemKey, message.id);
+                pendingToolByMessage.set(message.id, {
+                    threadId: event.threadId,
+                    turnKey,
+                    ...(itemKey ? { itemKey } : {}),
+                });
             }
             break;
         case "request.opened": {
@@ -196,16 +260,43 @@ bus.subscribe((event) => {
             break;
         }
         case "runtime.error":
-            pushMessage({ role: "bot", kind: "activity", tool: { name: `error: ${event.message.slice(0, 160)}`, ok: false } });
+            pushMessage({
+                role: "bot",
+                kind: "activity",
+                tool: { name: `error: ${event.message.slice(0, 160)}`, ok: false },
+                completedAt: eventAt,
+            });
             break;
         case "turn.completed": {
+            // Providers occasionally omit an item.completed frame (most commonly
+            // when interrupted). Never leave those rows spinning forever: settle
+            // only this exact turn's pending tools from the canonical turn outcome.
+            const pendingOk = event.ok && !/interrupt/i.test(event.stopReason ?? "");
+            for (const [messageId, pending] of [...pendingToolByMessage]) {
+                if (pending.turnKey !== turnKey)
+                    continue;
+                const existing = store.messagesFor(pending.threadId).find((message) => message.id === messageId);
+                const patched = store.patchMessage(pending.threadId, messageId, {
+                    tool: {
+                        name: existing?.tool?.name ?? "tool",
+                        ok: pendingOk,
+                        ...(existing?.tool?.detail ? { detail: existing.tool.detail } : {}),
+                    },
+                    completedAt: eventAt,
+                });
+                if (patched)
+                    broadcast({ kind: "message.patch", threadId: pending.threadId, message: patched });
+                forgetPendingTool(messageId);
+            }
             // the last live frame becomes a settled inline screen message —
             // the screenshot-in-chat moment
             const frame = stopScreenPoller(bot.id);
-            if (frame)
-                pushMessage({ role: "bot", kind: "screen", png: frame.png, mime: frame.mime });
+            if (frame) {
+                pushMessage({ role: "bot", kind: "screen", png: frame.png, mime: frame.mime, completedAt: eventAt });
+            }
             store.patchBot(bot.id, { busy: false, unread: true });
             broadcast({ kind: "bot", bot: store.bot(bot.id) });
+            turnStartedAtByTurn.delete(turnKey);
             break;
         }
     }

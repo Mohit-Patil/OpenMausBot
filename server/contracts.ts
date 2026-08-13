@@ -9,6 +9,7 @@ export type DriverKind = string;
 export type InstanceId = string;
 export type ThreadId = string;
 export type TurnId = string;
+export type AssistantTextPhase = "commentary" | "final_answer";
 
 // ── model selection ────────────────────────────────────────────────────
 // "Which model" is a data value carried on the request, never a service
@@ -62,11 +63,16 @@ export type RuntimeEvent = RuntimeEventBase &
         cost?: number | null;
         denials?: string[];
       }
-    | { type: "item.started"; itemType: "tool" | "reasoning"; title?: string }
+    | { type: "item.started"; itemType: "tool" | "reasoning"; title?: string; detail?: string }
     | { type: "item.updated"; itemType: "tool" | "reasoning"; tokens?: number | null }
-    | { type: "item.completed"; itemType: "tool"; ok: boolean }
-    | { type: "item.completed"; itemType: "assistant_text"; text: string }
-    | { type: "content.delta"; streamKind: "assistant_text" | "reasoning_text"; delta: string }
+    | { type: "item.completed"; itemType: "tool"; ok: boolean; detail?: string }
+    | { type: "item.completed"; itemType: "assistant_text"; text: string; phase?: AssistantTextPhase }
+    | {
+        type: "content.delta";
+        streamKind: "assistant_text" | "reasoning_text";
+        delta: string;
+        phase?: AssistantTextPhase;
+      }
     | {
         type: "request.opened";
         requestType: "permission" | "question";
