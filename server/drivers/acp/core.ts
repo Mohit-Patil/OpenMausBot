@@ -157,7 +157,11 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           detached: true,
         });
 
-        const state = { settled: false, promptSent: false, text: "" };
+        // ACP does not label assistant-message chunks as commentary or final
+        // answer. Keep the current prose segment separate: a following tool
+        // call proves it was progress narration, while prompt settlement
+        // proves the remaining segment is the final answer.
+        const state = { settled: false, promptSent: false, pendingText: "" };
         const asks = new Map<string, (behavior: string) => void>();
         let nextId = 1;
         let sessionId: string | null = null;
@@ -209,8 +213,14 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           }
           rpcPending.clear();
           active.delete(threadId);
-          if (state.text.trim()) {
-            emit({ ...base(threadId, turnId), type: "item.completed", itemType: "assistant_text", text: state.text });
+          if (state.pendingText.trim()) {
+            emit({
+              ...base(threadId, turnId),
+              type: "item.completed",
+              itemType: "assistant_text",
+              text: state.pendingText,
+              phase: "final_answer",
+            });
           }
           emit({ ...base(threadId, turnId), type: "turn.completed", ok, stopReason, cost: null });
           stop(); // the agent process does not exit on its own
@@ -294,7 +304,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             case "agent_message_chunk": {
               const delta = u.content?.text;
               if (typeof delta === "string" && delta) {
-                state.text += delta;
+                state.pendingText += delta;
                 emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta });
               }
               break;
@@ -307,6 +317,16 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
               break;
             }
             case "tool_call": {
+              if (state.pendingText.trim()) {
+                emit({
+                  ...base(threadId, turnId),
+                  type: "item.completed",
+                  itemType: "assistant_text",
+                  text: state.pendingText,
+                  phase: "commentary",
+                });
+                state.pendingText = "";
+              }
               emit({
                 ...base(threadId, turnId),
                 type: "item.started",

@@ -271,7 +271,7 @@ bus.subscribe((event) => {
             // Providers occasionally omit an item.completed frame (most commonly
             // when interrupted). Never leave those rows spinning forever: settle
             // only this exact turn's pending tools from the canonical turn outcome.
-            const pendingOk = event.ok && !/interrupt/i.test(event.stopReason ?? "");
+            const pendingOk = event.ok && !/interrupt|cancel|abort|declin|stop/i.test(event.stopReason ?? "");
             for (const [messageId, pending] of [...pendingToolByMessage]) {
                 if (pending.turnKey !== turnKey)
                     continue;

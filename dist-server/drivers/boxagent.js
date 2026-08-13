@@ -89,7 +89,7 @@ export const BoxAgentDriver = {
             (async () => {
                 const seen = new Set();
                 const startedAt = Date.now();
-                let lastText = "";
+                let pendingText = "";
                 try {
                     for (;;) {
                         if (cancelled)
@@ -106,10 +106,20 @@ export const BoxAgentDriver = {
                             const kind = String(ev.type ?? ev.kind ?? "");
                             const text = ev.text ?? ev.message ?? ev.data?.text ?? null;
                             if (/assistant|message|output/i.test(kind) && typeof text === "string" && text.trim()) {
-                                lastText = text;
+                                pendingText = text;
                                 emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta: text });
                             }
                             else if (/tool|command|exec|browse/i.test(kind)) {
+                                if (pendingText.trim()) {
+                                    emit({
+                                        ...base(threadId, turnId),
+                                        type: "item.completed",
+                                        itemType: "assistant_text",
+                                        text: pendingText,
+                                        phase: "commentary",
+                                    });
+                                    pendingText = "";
+                                }
                                 emit({
                                     ...base(threadId, turnId),
                                     type: "item.started",
@@ -124,23 +134,37 @@ export const BoxAgentDriver = {
                             const state = String(status?.prompt?.status ?? status?.status ?? "");
                             appendNative(threadId, { dir: "in", source: "box.prompt.status", msg: status });
                             if (/completed|succeeded|done/i.test(state)) {
-                                const result = status?.prompt?.result ?? status?.result ?? lastText;
-                                if (typeof result === "string" && result.trim() && result !== lastText) {
-                                    emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta: result });
+                                const result = status?.prompt?.result ?? status?.result ?? pendingText;
+                                const finalText = typeof result === "string" && result.trim() ? result : pendingText || "(finished)";
+                                if (finalText !== pendingText) {
+                                    emit({
+                                        ...base(threadId, turnId),
+                                        type: "content.delta",
+                                        streamKind: "assistant_text",
+                                        delta: finalText,
+                                        phase: "final_answer",
+                                    });
                                 }
                                 emit({
                                     ...base(threadId, turnId),
                                     type: "item.completed",
                                     itemType: "assistant_text",
-                                    text: typeof result === "string" && result.trim() ? result : lastText || "(finished)",
+                                    text: finalText,
+                                    phase: "final_answer",
                                 });
                                 active.delete(threadId);
                                 emit({ ...base(threadId, turnId), type: "turn.completed", ok: true, stopReason: null, cost: null });
                                 return;
                             }
                             if (/failed|error|cancelled|interrupted/i.test(state)) {
-                                if (lastText) {
-                                    emit({ ...base(threadId, turnId), type: "item.completed", itemType: "assistant_text", text: lastText });
+                                if (pendingText) {
+                                    emit({
+                                        ...base(threadId, turnId),
+                                        type: "item.completed",
+                                        itemType: "assistant_text",
+                                        text: pendingText,
+                                        phase: "final_answer",
+                                    });
                                 }
                                 active.delete(threadId);
                                 emit({ ...base(threadId, turnId), type: "turn.completed", ok: false, stopReason: state, cost: null });

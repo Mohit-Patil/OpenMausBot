@@ -76,20 +76,37 @@ posixOnly("ACP turns (fake CLI)", () => {
       "turn.started",
       "session.started",
       "content.delta",
+      "item.completed", // tool-preface commentary
       "item.started", // tool tc-1
       "item.completed", // tool tc-1 done
+      "content.delta",
       "thread.token-usage.updated",
-      "item.completed", // assistant_text (summed) on settle
+      "item.completed", // final assistant_text on settle
       "turn.completed",
     ]);
     expect(recorder.events.every((e) => e.turnId === turnId && e.provider === "grokAgent")).toBe(true);
     const usage = recorder.events.find((e) => e.type === "thread.token-usage.updated")!;
     expect(usage).toMatchObject({ input: 10, output: 5 });
-    const text = recorder.events.find((e) => e.type === "item.completed" && (e as any).itemType === "assistant_text")!;
-    expect((text as any).text).toBe("hello from fake acp");
+    const text = recorder.events.filter((e) => e.type === "item.completed" && (e as any).itemType === "assistant_text");
+    expect(text).toMatchObject([
+      { text: "I’ll run the tool.", phase: "commentary" },
+      { text: "hello from fake acp", phase: "final_answer" },
+    ]);
     const done = recorder.events.at(-1)!;
     expect(done).toMatchObject({ type: "turn.completed", ok: true });
     expect(instance.adapter.hasSession("t-happy")).toBe(false);
+  });
+
+  it("uses the same commentary and final-answer lifecycle for Gemini", async () => {
+    await create(GeminiAgentDriver);
+    await instance.adapter.sendTurn({ threadId: "t-gemini-activity", text: "hi" });
+    await recorder.until((e) => e.type === "turn.completed");
+
+    const text = recorder.events.filter((e) => e.type === "item.completed" && (e as any).itemType === "assistant_text");
+    expect(text).toMatchObject([
+      { provider: "geminiAgent", text: "I’ll run the tool.", phase: "commentary" },
+      { provider: "geminiAgent", text: "hello from fake acp", phase: "final_answer" },
+    ]);
   });
 
   it("passes ACP stdio flags and strips XAI_API_KEY from the child env", async () => {

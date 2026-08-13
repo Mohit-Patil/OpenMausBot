@@ -123,11 +123,23 @@ export const GrokDriver = {
                     const { text, usage } = await complete(messages, turn.model || MODELS.default, {
                         stream: true,
                         signal: abort.signal,
-                        onDelta: (delta) => emit({ ...base(threadId, turnId), type: "content.delta", streamKind: "assistant_text", delta }),
+                        onDelta: (delta) => emit({
+                            ...base(threadId, turnId),
+                            type: "content.delta",
+                            streamKind: "assistant_text",
+                            delta,
+                            phase: "final_answer",
+                        }),
                     });
                     appendNative(threadId, { dir: "in", source: "xai.chat.completions", msg: { text, usage } });
                     if (text.trim()) {
-                        emit({ ...base(threadId, turnId), type: "item.completed", itemType: "assistant_text", text });
+                        emit({
+                            ...base(threadId, turnId),
+                            type: "item.completed",
+                            itemType: "assistant_text",
+                            text,
+                            phase: "final_answer",
+                        });
                     }
                     if (usage) {
                         emit({ ...base(threadId, turnId), type: "thread.token-usage.updated", ...usage });
